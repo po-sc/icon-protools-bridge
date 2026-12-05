@@ -1,0 +1,15 @@
+# В репозиторий — только мост Pro Tools (huibridge/) и помощник PTSL (ptsl/); остальное в папке — другие проекты
+/*
+!/.gitignore
+!/README.md
+!/huibridge/
+!/ptsl/
+# сборка, логи, старое
+/huibridge/huibridge
+/huibridge/huicore
+/huibridge/huitest
+/huibridge/huisend
+/huibridge/huibridge.v1
+/huibridge/*.log*
+__pycache__/
+*.pyc
