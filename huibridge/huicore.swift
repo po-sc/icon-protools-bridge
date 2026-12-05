@@ -25,7 +25,18 @@ import Foundation
 
 setvbuf(stdout, nil, _IOLBF, 0)
 let verbose = CommandLine.arguments.contains("-v")
-let ICON = "iCON P1-Nano Порт 2"
+// Слот DAW на контроллере = номер MIDI-порта iCON («iCON P1-Nano Порт 2» / «… Port 2» — язык macOS не важен).
+// По умолчанию 2; другой слот: huibridge --daw 1 (или 3).
+let DAW: Int = {
+    let a = CommandLine.arguments
+    if let i = a.firstIndex(of: "--daw"), i + 1 < a.count, let n = Int(a[i + 1]), (1...3).contains(n) { return n }
+    return 2
+}()
+func iconPort(_ name: String) -> Int? {                       // «iCON P1-Nano Порт 2» → 2
+    guard name.hasPrefix("iCON P1-Nano") else { return nil }
+    return Int(name.split(separator: " ").last ?? "")
+}
+let ICON = "iCON P1-Nano, порт \(DAW)"
 let VNAME = "P1 HUI Bridge"
 let HERE = (CommandLine.arguments[0] as NSString).deletingLastPathComponent
 
@@ -110,6 +121,16 @@ func press(_ zone: Int, _ port: Int) -> [[UInt8]] {               // нажат�
 
 // ---------- состояние HUI (что прислал Pro Tools) ----------
 var led = [[Bool]](repeating: [Bool](repeating: false, count: 8), count: 8)   // [канал][порт]
+// Один фейдер: прошивка iCON переводит свой единственный фейдер на канал, где нажали Select (лог: фейдер
+// слал cc01/cc05). Мост всегда ведёт фейдер на канал 1 (= выделенная дорожка), а мотору отдаёт громкость
+// канала 1 на тот канал, где фейдер iCON сейчас «стоит».
+var iconFaderStrip = 0
+var fader0: (hi: UInt8, lo: UInt8) = (0, 0)
+func sendFaderToIcon() {
+    var m: [[UInt8]] = [[0xB0, 0x00, fader0.hi], [0xB0, 0x20, fader0.lo]]
+    if iconFaderStrip != 0 { m += [[0xB0, UInt8(iconFaderStrip), fader0.hi], [0xB0, UInt8(0x20 + iconFaderStrip), fader0.lo]] }
+    toIcon(m)
+}
 var names = [[UInt8]?](repeating: nil, count: 8)
 var zoneFromPT = 0, zoneFromIcon = 0
 var assignText = "Pan "                            // дисплей назначения V-pot (слот 8)
@@ -454,6 +475,13 @@ func fromPT(_ msg: [UInt8]) {
             if z < 8 && p < 8 { led[z][p] = v & 0x40 != 0 }
             if z == 0x0D && (p == 5 || p == 6) { jogLed[p - 5] = v & 0x40 != 0 }
             toIcon([[0xB0, 0x0C, UInt8(z)], msg]); return
+        case 0x00...0x07, 0x20...0x27:                  // фейдеры: контроллеру — только канал 1 (см. iconFaderStrip)
+            let n = cc & 0x0F
+            guard n == 0 else { return }
+            if cc < 0x20 { fader0.hi = v } else { fader0.lo = v }
+            toIcon([msg])
+            if iconFaderStrip != 0 { toIcon([[0xB0, UInt8((cc & 0xF0) | iconFaderStrip), v]]) }
+            return
         case 0x10...0x17:
             let n = cc - 0x10
             let quiet = Date().timeIntervalSince(lastToggle) > 0.6
@@ -494,16 +522,32 @@ func fromPT(_ msg: [UInt8]) {
 func fromIcon(_ msg: [UInt8]) {
     let kind = msg[0] & 0xF0
     // кнопки моста: CC 112–119 на 16-м канале (или Note 112–119) — в Pro Tools не пускаем
-    if msg.count == 3 && (112...119).contains(msg[1]) && (msg[0] == 0xBF || kind == 0x90 || kind == 0x80) {
-        if (msg[0] == 0xBF || kind == 0x90) && msg[2] > 0 { command(Int(msg[1])) }
+    if msg.count == 3 && msg[0] == 0xBF {                      // 16-й канал CC — только кнопки моста (отпускание шлёт BF 00 00)
+        if (112...119).contains(msg[1]) && msg[2] > 0 { command(Int(msg[1])) }
+        return
+    }
+    if msg.count == 3 && (112...119).contains(msg[1]) && (kind == 0x90 || kind == 0x80) {
+        if kind == 0x90 && msg[2] > 0 { command(Int(msg[1])) }
         return
     }
     if msg[0] == 0xB0 && msg.count == 3 {
         let cc = Int(msg[1]), v = msg[2]
         switch cc {
+        case 0x00...0x07, 0x20...0x27:                  // фейдер iCON с любого канала → канал 1
+            let n = cc & 0x0F
+            if n != iconFaderStrip { iconFaderStrip = n }
+            toPT([[0xB0, UInt8(cc & 0xF0), v]]); return
         case 0x0F: zoneFromIcon = Int(v); return
         case 0x2F:
             let z = zoneFromIcon, port = Int(v & 0x0F), down = v & 0x40 != 0
+            if z < 8 && port == 0 {                     // касание фейдера (с любого канала) → канал 1
+                iconFaderStrip = z
+                toPT([[0xB0, 0x0F, 0x00], msg]); return
+            }
+            if z < 8 && port == 1 && down && z != iconFaderStrip {   // Select на iCON переводит его фейдер на этот канал
+                iconFaderStrip = z
+                after(0.05) { sendFaderToIcon() }
+            }
             // нажатие ноба (MON N = канал N, порт 4): lr — сторона, balance/width — сброс панорамы
             if z < 8 && port == 4 && inPanAssign() {
                 if down {
@@ -540,8 +584,8 @@ func fromIcon(_ msg: [UInt8]) {
 
 func connectIcon() {
     var s: MIDIEndpointRef = 0, d: MIDIEndpointRef = 0
-    for i in 0..<MIDIGetNumberOfSources() where epName(MIDIGetSource(i)) == ICON { s = MIDIGetSource(i) }
-    for i in 0..<MIDIGetNumberOfDestinations() where epName(MIDIGetDestination(i)) == ICON { d = MIDIGetDestination(i) }
+    for i in 0..<MIDIGetNumberOfSources() where iconPort(epName(MIDIGetSource(i))) == DAW { s = MIDIGetSource(i) }
+    for i in 0..<MIDIGetNumberOfDestinations() where iconPort(epName(MIDIGetDestination(i))) == DAW { d = MIDIGetDestination(i) }
     if s != iconSrc {
         if iconSrc != 0 { MIDIPortDisconnectSource(inPort, iconSrc) }
         if s != 0 { MIDIPortConnectSource(inPort, s, nil) }
@@ -589,24 +633,24 @@ MIDIInputPortCreateWithBlock(client, "icon-in" as CFString, &inPort) { lp, _ in
     let c = copyList(lp)
     DispatchQueue.main.async {
         for x in c {
-            if x != [0x90, 0x00, 0x7F] { logIcon("ICON П2 " + hex(x)) }
+            if x != [0x90, 0x00, 0x7F] { logIcon("ICON П\(DAW) " + hex(x)) }
             iconParser.feed(x, fromIcon)
         }
     }
 }
-// Остальные порты iCON (1, 3, 4) — только в лог: видно, если контроллер стоит не на DAW 2
+// Остальные порты iCON — только в лог: видно, если контроллер стоит не на нужном слоте DAW
 var spyPort = MIDIPortRef()
 var spySrcs: [MIDIEndpointRef] = []
 MIDIInputPortCreateWithBlock(client, "icon-spy1" as CFString, &spyPort) { lp, ref in
     let c = copyList(lp); let n = Int(bitPattern: ref)
-    DispatchQueue.main.async { for x in c where x != [0x90, 0x00, 0x7F] { logIcon("ICON П\(n) (не DAW 2!) " + hex(x)) } }
+    DispatchQueue.main.async { for x in c where x != [0x90, 0x00, 0x7F] { logIcon("ICON П\(n) (не DAW \(DAW)!) " + hex(x)) } }
 }
 func connectSpy() {
     for s in spySrcs { MIDIPortDisconnectSource(spyPort, s) }
     spySrcs = []
     for i in 0..<MIDIGetNumberOfSources() {
         let e = MIDIGetSource(i), nm = epName(e)
-        for n in [1, 3, 4] where nm == "iCON P1-Nano Порт \(n)" {
+        if let n = iconPort(nm), n != DAW {
             MIDIPortConnectSource(spyPort, e, UnsafeMutableRawPointer(bitPattern: n)); spySrcs.append(e)
         }
     }

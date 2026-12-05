@@ -72,7 +72,7 @@ class PTSLError(Exception):
 
 class Client:
     def __init__(self, host='127.0.0.1', port=31416, timeout=3.0,
-                 company='poscripty', app='P1HUIBridge'):
+                 company='icon-protools-bridge', app='huibridge'):
         self.host, self.port, self.timeout = host, port, timeout
         self.session_id = ''
         self.company, self.app = company, app

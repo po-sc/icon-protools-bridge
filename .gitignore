@@ -13,3 +13,7 @@
 /huibridge/*.log*
 __pycache__/
 *.pyc
+/huibridge/huibridge.v1.swift
+/huibridge/probe.py
+!/tools/
+!/LICENSE

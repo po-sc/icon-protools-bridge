@@ -1,42 +1,29 @@
-# huibridge — iCON P1-Nano ⇄ Pro Tools (HUI)
+# huibridge — для разработки
 
-Мост между контроллером iCON P1-Nano (слот DAW 2 = «iCON P1-Nano Порт 2») и Pro Tools.
+Общее описание, установка и настройка — в [README в корне](../README.md).
 
-## Что делает
-- **Ping.** Прошивка P1-Nano в HUI не отвечает на ping Pro Tools → «unable to communicate with HUI». Отвечает мост.
-- **Фейдер и ноб 1 — на выделенной дорожке.** Выделил дорожку в любом месте сессии — банк сдвигается так,
-  что она на канале 1, следующие 7 — на нобах 2–8. Выделение узнаём через PTSL (Pro Tools Scripting Library).
-- **Стерео-панорама, 3 режима** (кнопки на экране, страница User 2 = кнопка «5», 3-й ряд):
-  Pan Bal (баланс, по умолчанию) · Pan Wide (ширина) · Pan L/R (одна сторона) · L <> R (сменить сторону).
-  Нажатие ноба: в L/R — сменить сторону; в баланс/ширина — сброс (стерео: L/R в края, моно: центр).
-- **Колесо — навигация по таймлайну** (когда Scrub/Shuttle выключены): щелчок = бит, быстро = такт;
-  при остановленном транспорте. Со Scrub/Shuttle — штатно.
-
-## Процессы
+## Файлы
 | файл | что |
 |---|---|
-| `huibridge` (`huiport.swift`) | держатель порта «P1 HUI Bridge» для Pro Tools; сам отвечает на ping; запускает и перезапускает `huicore` (в т.ч. когда файл пересобран). Почти никогда не перезапускается → Pro Tools не теряет связь. |
-| `huicore` (`huicore.swift`) | вся логика; запускает помощника PTSL |
-| `../ptsl/ptslwatch.py` | помощник PTSL: список дорожек, выделение, навигация колесом |
-| `../ptsl/ptslmini.py` | минимальный клиент PTSL без зависимостей (HTTP/2 + gRPC + protobuf вручную) |
+| `huiport.swift` → `huibridge` | держатель порта «P1 HUI Bridge»: ответ на ping, пересылка в huicore через «P1 HUI Link PT/Core», перезапуск huicore (упал → 1 с, файл пересобран → автоматически) |
+| `huicore.swift` → `huicore` | логика: банк за выделением, фейдер, панорама, колесо, кнопки; запускает `../ptsl/ptslwatch.py` |
+| `huitest.swift`, `huisend.swift` | тестовые утилиты: шлют в «P1 HUI Bridge TEST» (как от контроллера), читают «P1 HUI Bridge MON» (что ушло на контроллер) |
+| `pantest.py` | `state` · `lr [k]` (реальные кольца L/R) · `turn N` · `spin N` (быстро по щелчку) · `push` · `btn 112..115` · `bank ±1/±8` |
+| `measure.py` | замер, как Pro Tools отрабатывает шаги V-pot разной величины и темпа |
+| `selftest.sh` | полный прогон (выделение, фейдер, панорама, колесо) |
+| `build.sh`, `install-autostart.sh` | сборка и автозапуск (LaunchAgent `io.github.icon-protools-bridge`) |
 
-Автозапуск: LaunchAgent `com.poscripty.p1-huibridge` (`install-autostart.sh`, удалить — `--remove`).
-Логи: `huibridge-agent.log` (события), `huibridge-icon.log` (всё, что прислал контроллер, без ping).
+Служебные сообщения тестового входа: `F0 7D 01 F7` — Pan напрямую в Pro Tools; `F0 7D 02 cc vv … F7` — сырые `B0 cc vv` в Pro Tools (мимо склейки).
 
-## Обновить логику
+## Обновить логику на ходу
 ```bash
-swiftc -O huicore.swift -o huicore     # держатель сам перезапустит huicore через ~2 с
+swiftc -O huicore.swift -o huicore     # держатель сам перезапустит huicore через ~2 с, Pro Tools связь не теряет
 ```
-Пересобирать `huibridge` (держатель) — только если менялся `huiport.swift`; после этого в Pro Tools
-один раз Setup → Peripherals → OK.
+`huibridge` (держатель) пересобирать только при изменении `huiport.swift`; после этого в Pro Tools один раз Setup → Peripherals → OK.
 
-## Тесты (без рук)
-- `huitest <сек> "B0 …" …` — отправить в «P1 HUI Bridge TEST» (как от контроллера) и вывести, что ушло на контроллер («… MON»).
-  Служебные: `F0 7D 01 F7` — Pan напрямую в PT; `F0 7D 02 cc vv … F7` — сырые `B0 cc vv` в PT.
-- `pantest.py state|lr|turn|spin|push|btn|bank` — панорама/банк.
-- `../ptsl/seltest.py "<дорожка>"` — выделить дорожку через PTSL.
-- `measure.py` — как PT отрабатывает шаги V-pot разной величины/темпа.
-
-## Pro Tools
-Setup → MIDI → MIDI Input Devices: «P1 HUI Bridge» включён. Setup → Peripherals → MIDI Controllers #1:
-HUI, Receive From / Send To = «P1 HUI Bridge», 8 каналов.
+## Протокол HUI (что проверено)
+- ping `90 00 00` → ответ `90 00 7F`; кнопки/лампы — зона `B0 0F/0C zz` + порт `B0 2F/2C 4p|0p`;
+- фейдер `B0 0n hi` + `B0 2n lo`; V-pot `B0 4n vv` (бит 0x40 — вправо), кольцо `B0 1n` (01…0B, центр 46; моно на стороне R — 00);
+- имена `F0 00 00 66 05 00 10 nn c c c c F7`, nn 8 — дисплей назначения («Pan »/«PanR»);
+- зона 0x0A: канал ←/банк ←/канал →/банк → (порты 0–3), банк страничный; зона 0x0B порт 2 — Pan; 0x0C порт 1 — Default;
+  0x0D порт 5/6 — Scrub/Shuttle; колесо — `B0 0D`; нажатие энкодера iCON — зона n порт 4, Select — порт 1, касание фейдера — порт 0.
